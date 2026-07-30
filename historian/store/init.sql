@@ -42,6 +42,11 @@ SELECT create_hypertable('history_floats', 'tag_time', chunk_time_interval => IN
 SELECT create_hypertable('history_integers', 'tag_time', chunk_time_interval => INTERVAL '1 hour');
 SELECT create_hypertable('history_strings', 'tag_time', chunk_time_interval => INTERVAL '1 hour');
 
+SELECT set_chunk_time_interval('history_bools', INTERVAL '1 hour');
+SELECT set_chunk_time_interval('history_floats', INTERVAL '1 hour');
+SELECT set_chunk_time_interval('history_integers', INTERVAL '1 hour');
+SELECT set_chunk_time_interval('history_strings', INTERVAL '1 hour');
+
 -- Создаем индексы для быстрых запросов
 CREATE INDEX idx_bools_time ON history_bools (tag_time DESC);
 CREATE INDEX idx_bools_tag_id ON history_bools (tag_id);
