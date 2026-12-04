@@ -21,34 +21,63 @@ logging.basicConfig(level=log_level)
 
 print(f'Loaded logger with log_level: {log_level_str}')
 
+# Формат строки создаётся один раз на модуль, а не на каждый вызов get_logger
+formatter = logging.Formatter(
+    '%(asctime)s.%(msecs)03d:%(levelname)-8s: %(name)s.%(funcName)s():%(lineno)d: %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+
+
+def get_console_handler():
+    """Единственный на процесс консольный handler — его же ведёт QueueListener."""
+    global console_handler
+    if console_handler is None:
+        console_handler = logging.StreamHandler()
+        console_handler.setFormatter(formatter)
+    return console_handler
+
+
+def _direct_handlers(log):
+    """Handler'ы, пишущие сразу в поток (QueueHandler к ним не относится)."""
+    return [h for h in log.handlers if not isinstance(h, QueueHandler)]
+
 
 def get_logger(name:str, logq:Queue=None):
-    global log_queue, console_handler
-    
-    # Применяем форматтер
-    formatter = logging.Formatter(
-        '%(asctime)s.%(msecs)03d:%(levelname)-8s: %(name)s.%(funcName)s():%(lineno)d: %(message)s',
-        datefmt='%Y-%m-%d %H:%M:%S'
-    )
+    """
+    Логгер по имени. Идемпотентен: повторный вызов НЕ добавляет handler.
 
-    # Создание обработчика с выводом в терминал
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(formatter)           
-    
+    logging.getLogger(name) отдаёт один и тот же объект на процесс, а раньше сюда на
+    каждый вызов вешался новый StreamHandler/QueueHandler. Скрипты и коннекторы
+    создаются заново при каждой загрузке конфигурации (store.get_config ->
+    Script.__init__ -> get_logger), поэтому на k-й загрузке каждая строка печаталась
+    k раз ('success build script: 10_script' x5 в логе), а список handler'ов рос
+    без предела (утечка памяти + O(N) на запись).
+
+    Правила:
+      * с очередью — ровно один QueueHandler на эту очередь, прямые handler'ы
+        снимаются (выводит QueueListener, иначе была бы двойная печать);
+      * без очереди — один общий консольный handler на процесс;
+      * propagate=False всегда: root-логгер из basicConfig дублировал записи.
+    """
+    global log_queue
+
     log = logging.getLogger(name)
 
     if logq:
         log_queue = logq
-        handler = QueueHandler(logq)
-        log.propagate = False
-        log.addHandler(handler)
-    else:
-        log.addHandler(console_handler)  
+        for handler in _direct_handlers(log):
+            log.removeHandler(handler)
+        if not any(isinstance(h, QueueHandler) and h.queue is logq for h in log.handlers):
+            log.addHandler(QueueHandler(logq))
+    elif not _direct_handlers(log):
+        log.addHandler(get_console_handler())
 
-    current_log_level = log.getEffectiveLevel()
-    log.info(f'get default logger: {name}, {logging.getLevelName(current_log_level)}')
+    log.propagate = False
+
+    log.debug(f'get logger: {name}, {logging.getLevelName(log.getEffectiveLevel())}')
 
     return log
+
 
 def start():
     global listener
@@ -57,7 +86,7 @@ def start():
     if log_queue:
         listener = logging.handlers.QueueListener(
             log_queue,
-            console_handler,
+            get_console_handler(),
             respect_handler_level=True
         )
         listener.start()

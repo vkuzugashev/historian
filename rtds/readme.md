@@ -148,6 +148,21 @@ max_age = 300    # принудительная запись каждые 300 с
 Параметры хранилища (`.env`): `STORE_DB_URL`, `STORE_BATCH_SIZE`,
 `STORE_DB_TIMEOUT`, `STORE_HISTORY_HOURS`, `STORE_DEADBAND`, `STORE_MAX_AGE`.
 
+### 🧾 Логирование
+
+Все процессы пишут через `loggers/logger.py:get_logger(name, log_queue)` в общую
+`mp.Queue`, которую выводит `QueueListener` главного процесса (`logger.start()`).
+
+- `get_logger()` идемпотентен: повторный вызов для того же имени НЕ добавляет
+  handler. Раньше на каждую загрузку конфигурации (скрипты и коннекторы создаются
+  заново при каждом `reload`) на логгер вешался ещё один handler — k-я загрузка
+  печатала каждую строку k раз (`success build script: 10_script` x5 в логе), а
+  список handler'ов рос без предела.
+- При переходе на очередь прямые `StreamHandler` снимаются, `propagate=False`
+  всегда — иначе root-логгер из `basicConfig` дублировал записи.
+- Служебная строка `get logger: <name>` переведена в `DEBUG` (при `LOG_LEVEL=INFO`
+  не видна).
+
 ## 📊 Метрики
 Для мониторинга работы RTDS собираются ключевые метрики:
 
