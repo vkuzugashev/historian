@@ -17,10 +17,32 @@ from loggers import logger
 from configs import config_ods
 from store import sqldb as store
 from models.command import CommandEnum, Command
+from api import security
 
 app = Flask(__name__)
 
 API_PORT = int(os.getenv('API_PORT', '5001'))
+
+
+@app.before_request
+def auth_gate():
+    """JWT от services/auth на управляющих эндпоинтах (AUTH_ENABLED).
+
+    Открыто всегда: /api/state, /api/current, /api/history, GET
+    /api/tags/<name>, /spec, /api/docs. 401 — нет/плохой токен,
+    403 — нет scope. См. api/security.py.
+    """
+    try:
+        claims = security.check(request.headers.get('Authorization'),
+                                request.path, request.method)
+    except security.AuthError as exc:
+        app.logger.warning(f'auth denied {request.method} {request.path}: {exc}')
+        return {'error': str(exc)}, exc.status
+    if claims:
+        request.jwt_claims = claims
+        app.logger.info(f'auth ok {request.method} {request.path}: '
+                        f'sub={claims.get("sub")} rev-jti={claims.get("jti")}')
+
 
 # Очередь для обмена данными между процессами
 API_COMMAND_QUEUE: mp.Queue = None

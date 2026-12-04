@@ -25,3 +25,5 @@ var/
 data/
 cache/
 uploads/
+jwks_cache.json
+

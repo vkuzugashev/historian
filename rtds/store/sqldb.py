@@ -25,6 +25,9 @@ BATCH_SIZE = int(os.getenv('STORE_BATCH_SIZE', '100'))
 STORE_HISTORY_HOURS = int(os.getenv('STORE_HISTORY_HOURS', '24'))
 SQL_ENGINE_ECHO = os.getenv('STORE_SQL_ENGINE_ECHO', 'false').lower() in ('true', '1', 'on','yes')
 DB_URL = os.getenv('STORE_DB_URL','sqlite:///data/history.db')
+# sqlite по умолчанию ждёт write-блокировку 5 с — мало, когда storage пишет батчи;
+# при загрузке конфига (set_config) DDL/DML ждал бы и падал с "database is locked"
+STORE_DB_TIMEOUT = int(os.getenv('STORE_DB_TIMEOUT', '30'))
 
 # sqlite3 создаёт файл, но не каталог: без этого connect даёт
 # "unable to open database file" (тот же паттерн, что в core/db.py)
@@ -109,64 +112,76 @@ class State(Base):
 def get_engine():
     global engine
     if not engine:
-        engine = create_engine(DB_URL, echo=SQL_ENGINE_ECHO)
+        kwargs = {}
+        if DB_URL.startswith('sqlite'):
+            # timeout: ждать write-блокировку до STORE_DB_TIMEOUT секунд вместо
+            # мгновенного OperationalError "database is locked" при конкурентных
+            # батчах storage (см. также WAL в init_db)
+            kwargs['connect_args'] = {'timeout': STORE_DB_TIMEOUT}
+        engine = create_engine(DB_URL, echo=SQL_ENGINE_ECHO, **kwargs)
     return engine
+
+def _add_connectors(session: Session, connectors: dict):
+    for item in connectors.values():
+        log.debug(f'save connector item: {item}')
+        connector = Connector(
+            id=item.name,
+            cycle=item.cycle,
+            is_read_only=item.is_read_only,
+            connection_string=item.connection_string,
+            description=item.description,
+            updated_at=datetime.now(timezone.utc)
+        )
+        session.add(connector)
+        log.debug(f'save connector item: {connector}')
 
 def set_connectors(connectors:dict):
     engine = get_engine()
-    with Session(engine) as session: 
-        for item in connectors.values():
-            log.debug(f'save connector item: {item}')
-            connector = Connector(
-                id=item.name,
-                cycle=item.cycle,
-                is_read_only=item.is_read_only,
-                connection_string=item.connection_string,
-                description=item.description,
-                updated_at=datetime.now(timezone.utc)
-            )
-            session.add(connector)
-            log.debug(f'save connector item: {connector}')
-        else:
-            session.commit()
+    with Session(engine) as session:
+        _add_connectors(session, connectors)
+        session.commit()
+
+def _add_tags(session: Session, tags: dict):
+    for item in tags.values():
+        log.debug(f'save tag item: {item}')
+        connector = Tag(
+            id=item.name,
+            type_=item.get_type_name(),
+            min_=item.min_,
+            max_=item.max_,
+            is_log=item.is_log,
+            connector_name=item.connector_name,            
+            source=item.source,
+            value=item.value,
+            description=item.description,
+            updated_at=datetime.now(timezone.utc)
+        )
+        session.add(connector)
 
 def set_tags(tags:dict):
     engine = get_engine()
-    with Session(engine) as session: 
-        for item in tags.values():
-            log.debug(f'save tag item: {item}')
-            connector = Tag(
-                id=item.name,
-                type_=item.get_type_name(),
-                min_=item.min_,
-                max_=item.max_,
-                is_log=item.is_log,
-                connector_name=item.connector_name,            
-                source=item.source,
-                value=item.value,
-                description=item.description,
-                updated_at=datetime.now(timezone.utc)
-            )
-            session.add(connector)
-        else:
-            session.commit()
+    with Session(engine) as session:
+        _add_tags(session, tags)
+        session.commit()
+
+def _add_scripts(session: Session, scripts: dict):
+    for item in scripts.values():
+        log.debug(f'save script item: {item}')
+        script = Script(
+            id=item.name,
+            cycle=item.cycle,
+            is_active=item.is_active,
+            script=item.script,
+            description=item.description,
+            updated_at=datetime.now(timezone.utc)
+        )
+        session.add(script)
 
 def set_scripts(scripts:dict):
     engine = get_engine()
-    with Session(engine) as session: 
-        for item in scripts.values():
-            log.debug(f'save script item: {item}')
-            script = Script(
-                id=item.name,
-                cycle=item.cycle,
-                is_active=item.is_active,
-                script=item.script,
-                description=item.description,
-                updated_at=datetime.now(timezone.utc)
-            )
-            session.add(script)
-        else:
-            session.commit()
+    with Session(engine) as session:
+        _add_scripts(session, scripts)
+        session.commit()
 
 def get_config(server):
     """
@@ -220,7 +235,18 @@ def get_config(server):
 
 def set_config(connectors, tags, scripts, meta: dict = None):
     """
-    Сохранить конфигурацию в БД
+    Сохранить конфигурацию в БД (атомарная замена)
+
+    Раньше здесь был drop_all+create_all: в окне между DROP и CREATE конкурентные
+    читатели (GET /api/state в API-процессе, reload в главном) падали с
+    "no such table", а если DROP прерывался на database is locked (батч storage) —
+    база оставалась вовсе без таблиц и сервер падал по кругу. Плюс drop_all
+    стирал history/current вместе с конфигурацией.
+
+    Теперь: идемпотентный create_all (без окна) и ОДНА write-транзакция,
+    заменяющая только конфигурационные таблицы (tags/connectors/scripts) и
+    meta-строки state. В WAL читатели видят старую конфигурацию до commit;
+    history/current не затрагиваются — архив переживает загрузку конфига.
 
     meta (лист Meta из config.ods) пишется в таблицу state строками
     config_version / config_hash / config_source — их отдаёт /api/state,
@@ -228,20 +254,24 @@ def set_config(connectors, tags, scripts, meta: dict = None):
     """
     engine = get_engine()
 
-    Base.metadata.drop_all(engine)
-    Base.metadata.create_all(engine)    
+    # идемпотентно (checkfirst=True): гарантирует таблицы без destructive DDL
+    Base.metadata.create_all(engine)
 
-    if connectors:
-        set_connectors(connectors)
-    
-    if tags:
-        set_tags(tags)
-    
-    if scripts:
-        set_scripts(scripts)
+    with Session(engine) as session:
+        session.execute(delete(Connector))
+        session.execute(delete(Tag))
+        session.execute(delete(Script))
 
-    if meta:
-        with Session(engine) as session:
+        if connectors:
+            _add_connectors(session, connectors)
+
+        if tags:
+            _add_tags(session, tags)
+
+        if scripts:
+            _add_scripts(session, scripts)
+
+        if meta:
             for state_id, desc in (
                     ('config_version', 'registry revision loaded from config.ods'),
                     ('config_hash', 'sha256 snapshot of the loaded config'),
@@ -253,7 +283,10 @@ def set_config(connectors, tags, scripts, meta: dict = None):
                     continue
                 session.merge(State(id=state_id, value=str(meta[key]),
                                     description=desc))
-            session.commit()
+
+        session.commit()
+
+    if meta and meta.get('registry_rev') is not None:
         log.info(f"config version stored: {meta.get('registry_rev')} "
                  f"({meta.get('source')})")
 
@@ -515,10 +548,31 @@ def delete_old_history():
                     )
 
 def clear_config():
+    """
+    Полный сброс: конфигурация + архив (history/current) + служебные строки state.
+
+    Раньше здесь тоже был drop_all+create_all (см. set_config): в окне между DROP и
+    CREATE читатели (GET /api/state) падали с "no such table: state", а прерванный
+    на database is locked DROP оставлял базу вовсе без схемы — сервер поднимался по
+    кругу. Теперь схема не затрагивается: идемпотентный create_all (гарантирует
+    таблицы на базе, созданной старым кодом) и ОДНА write-транзакция с DELETE.
+    В WAL читатели видят старые данные до commit, история операций остаётся.
+    """
     engine = get_engine()
-    Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
-    log.info('database initialized') 
+
+    with Session(engine) as session:
+        session.execute(delete(History))
+        session.execute(delete(Current))
+        session.execute(delete(Tag))
+        session.execute(delete(Connector))
+        session.execute(delete(Script))
+        session.execute(delete(State))
+        session.commit()
+
+    # кэш архивации живёт в процессе storage — здесь чистится копия этого процесса
+    _last_archived.clear()
+    log.info('configuration cleared')
 
 def collect_store_metrics():
     metrics.collect_process_metrics('store', metrics_queue)

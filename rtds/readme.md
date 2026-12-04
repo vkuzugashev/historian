@@ -128,6 +128,26 @@ deadband = 0.5   # минимальное изменение для записи
 max_age = 300    # принудительная запись каждые 300 сек
 ```
 
+### ⚙️ Конкурентный доступ к SQLite (загрузка конфигурации)
+
+Одну базу пишут несколько процессов: storage (батчи `history`/`current`), главный
+(`reload`/`clear` по команде из API) и API (`POST /api/config`, `GET /api/state`).
+Условия, при которых загрузка новой конфигурации не роняет сервер:
+
+- журнал **WAL** + `synchronous=NORMAL` (`init_db`) — читатели не ждут писателя и
+  видят старую конфигурацию до её commit;
+- `connect_args={'timeout': STORE_DB_TIMEOUT}` (по умолчанию 30 с) — writers ждут
+  блокировку вместо мгновенного `database is locked`;
+- `set_config`/`clear_config` **без `drop_all`**: идемпотентный `create_all` + одна
+  write-транзакция с `DELETE`. Прежний `drop_all+create_all` открывал окно без
+  таблиц — `GET /api/state` падал с `OperationalError: no such table: state`, а
+  прерванный на блокировке DROP оставлял базу вовсе без схемы, и сервер поднимался
+  по кругу; `set_config` к тому же стирал архив вместе с конфигурацией (теперь
+  архив переживает загрузку конфига, очищается только явным `/api/config/clear`).
+
+Параметры хранилища (`.env`): `STORE_DB_URL`, `STORE_BATCH_SIZE`,
+`STORE_DB_TIMEOUT`, `STORE_HISTORY_HOURS`, `STORE_DEADBAND`, `STORE_MAX_AGE`.
+
 ## 📊 Метрики
 Для мониторинга работы RTDS собираются ключевые метрики:
 
@@ -224,7 +244,41 @@ curl -X POST http://localhost:5002/api/tags/Temperature \
 - Неизвестный тег → отклоняется; тег read-only коннектора или коннектор в карантине → пропускается.
 - Запись идёт по существующему пути `set()`/коннектора, логика супервизора и scan-cycle не затронута.
 
-> ⚠️ **RTDS API не имеет аутентификации.** Эндпоинт записи `POST /api/tags/<name>` даёт внешнюю запись в источник данных. При развёртывании обязательна сетевая сегментация (доступ только из доверенной сети DCA) или токен-проверка на обратном прокси.
+### Безопасность: JWT-доступ к управляющим эндпоинтам
+
+Управление конфигурацией защищено токенами RS256 от службы авторизации
+[`services/auth`](../../auth/readme.md) (проверка локальная, по JWKS — см.
+`api/security.py`). Данные/мониторинг остаются открытыми: скрапинг состояний,
+чтение значений тегов и историка не требуют токена никогда.
+
+| Эндпоинт | Требует scope |
+|---|---|
+| `POST /api/config`, `/api/config/reload`, `/api/config/clear` | `config.write` |
+| `GET /api/config` | `config.read` |
+| `POST /api/connectors/<name>/restart` | `connector.restart` |
+| `POST /api/tags/<name>` | `tag.write` (клиент `dis`) |
+| `GET /api/state`, `/api/current`, `/api/history`, `/api/tags/<name>` | открыто |
+
+Переменные (`.env`, шаблон — `.env.example`):
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
+| `AUTH_ENABLED` | `False` | вкл./выкл. проверку JWT (off = прежнее поведение) |
+| `AUTH_ISSUER` | `http://localhost:5005` | адрес services/auth (JWKS: `{ISSUER}/.well-known/jwks.json`) |
+| `AUTH_AUDIENCE` | `rtds` | ожидаемый claim `aud` |
+| `AUTH_PUBLIC_KEY_FILE` | — | офлайн-режим: PEM публичного ключа, сеть до issuer'а не нужна |
+| `AUTH_JWKS_TTL` | `300` | TTL кэша JWKS, сек; кэш на диске (`jwks_cache.json`), при недоступном issuer используется stale-кэш |
+
+Отказоустойчивость: **управление — fail-closed** (без валидного токена
+изменение конфига запрещено; при полностью пустом кэше ключей и мёртвом
+issuer управляющие запросы отклоняются), **данные — fail-open** (сбор,
+хранение, отдача значений и state не зависят от доступности auth).
+`X-Api-Token` (`RtdsServer.api_token`) сохранён как fallback для
+токен-проверки на обратном прокси; JWT имеет приоритет.
+
+> ⚠️ При `AUTH_ENABLED=True` запись тегов из DIS (`POST /api/tags/<name>`)
+> требует сервисного токена scope `tag.write` — интеграция клиента DIS —
+> отдельная задача (клиент `dis` уже засеян в `services/auth/clients.json`).
 
 ---
 
