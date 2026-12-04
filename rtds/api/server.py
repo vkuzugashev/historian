@@ -80,9 +80,12 @@ def get_config():
     app.logger.debug(f'get_config')
     try:
         connectors, tags, scripts = store.export_config()
+        # версия загруженной конфигурации — на отдельной закладке Meta
+        meta = store.get_meta()
         # получить имя временного файла
         config_file_path = tempfile.gettempdir() + "/config.ods"
-        config_ods.export_to_file(connectors, tags, scripts, config_file_path)
+        config_ods.export_to_file(connectors, tags, scripts, config_file_path,
+                                  meta=meta)
         if os.path.exists(config_file_path):
             # выгрузить файл клиенту
             if request.method == 'GET':
@@ -136,11 +139,22 @@ def set_config():
         configFile = os.path.join(app.config["UPLOAD_FOLDER"], filename)
         file.save(configFile)
 
-        # Загрузка файла
-        connectors, tags, scripts = config_ods.load_from_file(configFile)
-        store.set_config(connectors, tags, scripts)
+        # Загрузка файла (лист Meta с версией реестра — 4-е значение)
+        connectors, tags, scripts, meta = config_ods.load_from_file(configFile)
+        store.set_config(connectors, tags, scripts, meta=meta)
 
-        return {"status": "ok"}, 201
+        # автоматически перезапускаем коннекторы с новой конфигурацией:
+        # применяет исправленный конфиг и снимает карантин с починенных коннекторов
+        reload_scheduled = False
+        if API_COMMAND_QUEUE is not None:
+            API_COMMAND_QUEUE.put(Command(CommandEnum.RELOAD))
+            reload_scheduled = True
+        else:
+            app.logger.warning('API_COMMAND_QUEUE is not set: config saved, but reload not triggered')
+
+        return {"status": "ok",
+                "config_version": (meta or {}).get('registry_rev'),
+                "reload": "scheduled" if reload_scheduled else "skipped"}, 201
     except Exception as err:
         app.logger.error(f'{err}')
         error_message = err.args[0]
@@ -160,6 +174,31 @@ def reload():
     if API_COMMAND_QUEUE:
       API_COMMAND_QUEUE.put(Command(CommandEnum.RELOAD))
       return {'status': 'OK'}
+    else:
+      return {'error': 'API_COMMAND_QUEUE not defined'}, 400
+
+@app.route('/api/connectors/<name>/restart', methods=['POST'])
+def connector_restart(name):
+    """
+        Restart a single connector by name (also clears its quarantine and resets restart budget)
+        ---
+        tags:
+          - connectors
+        parameters:
+          - name: name
+            in: path
+            type: string
+            required: true
+            description: Connector name
+        responses:
+          200:
+            description: Restart command scheduled
+          400:
+            description: API_COMMAND_QUEUE not defined
+    """
+    if API_COMMAND_QUEUE:
+      API_COMMAND_QUEUE.put(Command(CommandEnum.RESTART_CONNECTOR, {'name': name}))
+      return {'status': 'OK', 'connector': name, 'restart': 'scheduled'}
     else:
       return {'error': 'API_COMMAND_QUEUE not defined'}, 400
 
@@ -289,6 +328,71 @@ def get_state():
         app.logger.error(f'{err}')
         error_message = err.args[0]
         return {'error': error_message}, 400
+
+@app.route('/api/tags/<name>', methods=['GET'])
+def get_tag_current(name):
+    """
+        Get current value of a single tag by name
+        ---
+        tags:
+          - tag values
+        parameters:
+          - name: name
+            in: path
+            type: string
+            required: true
+            description: tag name (== tag_id)
+        responses:
+          200:
+            description: get success
+          404:
+            description: tag not found
+    """
+    app.logger.debug(f'get_tag_current {name}')
+    try:
+        for item in store.get_current():
+            if item.get('id') == name:
+                result = dict(item)
+                result['name'] = item.get('id')
+                return result, 200
+        return {'error': f'tag "{name}" not found'}, 404
+    except Exception as err:
+        app.logger.error(f'{err}')
+        return {'error': str(err)}, 400
+
+@app.route('/api/tags/<name>', methods=['POST'])
+def set_tag_value(name):
+    """
+        Write a tag value by name (async: queued to the connector write path)
+        ---
+        tags:
+          - tag values
+        parameters:
+          - name: name
+            in: path
+            type: string
+            required: true
+            description: tag name (== tag_id)
+        responses:
+          202:
+            description: write accepted and scheduled
+          400:
+            description: bad request
+          404:
+            description: API_COMMAND_QUEUE not defined
+    """
+    app.logger.debug(f'set_tag_value {name}')
+    if API_COMMAND_QUEUE is None:
+        return {'error': 'API_COMMAND_QUEUE not defined'}, 404
+    try:
+        data = request.get_json(silent=True) or {}
+        if 'value' not in data:
+            return {'error': 'missing "value" in request body'}, 400
+        API_COMMAND_QUEUE.put(Command(CommandEnum.WRITE, {'name': name, 'value': data.get('value')}))
+        return {'status': 'accepted', 'tag': name}, 202
+    except Exception as err:
+        app.logger.error(f'{err}')
+        return {'error': str(err)}, 400
 
 def run(log_queue=None, api_queue=None, metrics_queue=None):
    global API_COMMAND_QUEUE   

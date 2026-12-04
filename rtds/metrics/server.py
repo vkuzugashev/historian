@@ -21,6 +21,7 @@ class MetricEnum(Enum):
     KAFKA_PRODUCER_DURATION=8
     PROCESS_CPU_USAGE=9
     PROCESS_MEMORY_USAGE=10    
+    CONNECTOR_STATUS=11    
 
 
 class Metric:
@@ -111,6 +112,12 @@ PROCESS_MEMORY_USAGE = Gauge(
     labelnames=['process']
 )
 
+CONNECTOR_STATUS = Gauge(
+    name='connector_status',
+    documentation='Состояние коннектора: 1 = жив, 0 = в карантине',
+    labelnames=['connector']
+)
+
 def handle_metrics():
     if shared_metrics_queue:
         last_time = time.time()
@@ -152,6 +159,8 @@ def handle_metrics():
                         PROCESS_CPU_USAGE.labels(*metric.labels).set(metric.value)
                     case MetricEnum.PROCESS_MEMORY_USAGE:
                         PROCESS_MEMORY_USAGE.labels(*metric.labels).set(metric.value)
+                    case MetricEnum.CONNECTOR_STATUS:
+                        CONNECTOR_STATUS.labels(*metric.labels).set(metric.value)
                     case _:
                         log.warning(f'Unsupported metric: {metric}')
             except KeyboardInterrupt:

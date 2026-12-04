@@ -3,8 +3,10 @@
 import os, sys
 import json
 from typing import List
+from datetime import datetime, timezone
 import logging
 from kafka import KafkaConsumer
+from prometheus_client import start_http_server
 import time
 
 sys.path.extend(['.','..'])
@@ -17,12 +19,38 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# Логгер уровня модуля (используется в функциях ниже)
+log = logging.getLogger('kafka_consumer')
+
 # === Настройки из .env ===
 KAFKA_BOOTSTRAP_SERVERS = os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'kafka:9092').split(',')
 KAFKA_TOPIC = os.getenv('KAFKA_TOPIC', 'history_data')
 KAFKA_GROUP_ID = os.getenv('KAFKA_GROUP_ID', 'history_consumer')
 KAFKA_AUTO_COMMIT_INTERVAL_MS = int(os.getenv('KAFKA_AUTO_COMMIT_INTERVAL_MS', '5000'))
 KAFKA_SESSION_TIMEOUT_MS = int(os.getenv('KAFKA_SESSION_TIMEOUT_MS', '10000'))
+
+# Порт Prometheus-экспортёра (метрики historian)
+METRICS_PORT = int(os.getenv('METRICS_PORT', '4000'))
+
+
+def _parse_time(value) -> datetime:
+    """Приводит временную метку из сообщения (ISO 8601, суффикс Z) к aware-datetime в UTC."""
+    if isinstance(value, datetime):
+        dt = value
+    elif value in (None, ''):
+        return datetime.now(timezone.utc)
+    else:
+        s = str(value)
+        if s.endswith('Z'):
+            s = s[:-1] + '+00:00'
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            log.warning(f"Unparseable tag_time '{value}', using now()")
+            return datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def deserialize_message(value: bytes) -> List[HistoryMessage]:
@@ -48,7 +76,7 @@ def deserialize_message(value: bytes) -> List[HistoryMessage]:
         for item in data:
             msg = HistoryMessage(
                 tag_id=item.get('tg'),
-                tag_time=item.get('tm'),
+                tag_time=_parse_time(item.get('tm')),
                 tag_type=item.get('tp'),
                 status=item.get('st'),
                 bool_value=item.get('bv'),
@@ -72,6 +100,13 @@ def start_consumer():
 
     # Инициализируем БД
     store.init_db()
+
+    # Поднимаем Prometheus-экспортёр (метрики historian: consumer_duration, store_duration)
+    try:
+        start_http_server(METRICS_PORT)
+        log.info(f"Prometheus metrics server started on port {METRICS_PORT}")
+    except Exception as e:
+        log.error(f"Failed to start metrics server on port {METRICS_PORT}: {e}")
 
     # Создаём consumer
     consumer = KafkaConsumer(

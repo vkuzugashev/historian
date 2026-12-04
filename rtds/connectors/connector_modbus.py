@@ -62,6 +62,12 @@ but got:
                                    auto_open=self.auto_open,
                                    auto_close=self.auto_close,
                                    timeout=self.timeout)
+        # карта имя тега -> tag для операций записи (self.tags: list[(name, tag)] или dict)
+        if isinstance(self.tags, dict):
+            tag_items = self.tags.items()
+        else:
+            tag_items = self.tags or []
+        self._tags_by_name = {key: tag for key, tag in tag_items}
         self.log.debug(self)
 
     def _source_parse(self, source):
@@ -111,6 +117,32 @@ but got:
         except Exception as e:
             return None
         
+    def _write(self, source, value):
+        #source = 'C:0:1' | 'RH:0:1' | 'RH:0:6'
+        try:
+            sl = self._source_parse(source)
+        except ValueError as e:
+            self.log.error(f'Fail parse source: {source}, {e}')
+            return False
+        try:
+            if sl[0] == 'C':
+                if sl[2] != 1:
+                    self.log.error(f'coil write supports single address only: {source}')
+                    return False
+                return self.client.write_coil(sl[1], bool(value))
+            elif sl[0] == 'RH':
+                if sl[2] == 1:
+                    return self.client.write_register(sl[1], int(value))
+                else:
+                    values = value if isinstance(value, (list, tuple)) else [value]
+                    return self.client.write_registers(sl[1], [int(v) for v in values])
+            else:
+                self.log.error(f'write not supported for source type: {source}')
+                return False
+        except Exception as e:
+            self.log.error(f'write error source={source}, value={value}: {e}')
+            return False
+
     def open(self):
         self.log.debug(f'Opening connection to {self.host}:{self.port}')
         if not self.auto_open:
@@ -148,7 +180,12 @@ but got:
         if not self.is_read_only and self.write_queue is not None:
             while not self.write_queue.empty():
                 value = self.write_queue.get()
-                log.dbug(f'write tag: {value}')
+                tag = self._tags_by_name.get(value.name)
+                if tag is None:
+                    self.log.error(f'write tag not found: {value.name}')
+                    continue
+                self.log.debug(f'write tag: {value.name} = {value.value}, source: {tag.source}')
+                self._write(tag.source, value.value)
         self.log.debug(f'write cycle processed')
 
 if __name__ == '__main__':

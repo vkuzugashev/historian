@@ -26,6 +26,21 @@ STORE_HISTORY_HOURS = int(os.getenv('STORE_HISTORY_HOURS', '24'))
 SQL_ENGINE_ECHO = os.getenv('STORE_SQL_ENGINE_ECHO', 'false').lower() in ('true', '1', 'on','yes')
 DB_URL = os.getenv('STORE_DB_URL','sqlite:///data/history.db')
 
+# sqlite3 создаёт файл, но не каталог: без этого connect даёт
+# "unable to open database file" (тот же паттерн, что в core/db.py)
+if DB_URL.startswith('sqlite:///'):
+    _db_dir = os.path.dirname(DB_URL[len('sqlite:///'):])
+    if _db_dir:
+        os.makedirs(_db_dir, exist_ok=True)
+
+# Стратегия архивации (см. readme: deadband + anti-drift max_age).
+# По умолчанию выключено (0) -> каждое изменение пишется в history (прежнее поведение).
+DEADBAND = float(os.getenv('STORE_DEADBAND', '0'))
+MAX_AGE = int(os.getenv('STORE_MAX_AGE', '0'))
+ARCHIVE_FILTERING = (DEADBAND > 0 or MAX_AGE > 0)
+# tag_id -> (value, status, time) последней записанной в history записи
+_last_archived = {}
+
 metrics_queue = None
 engine = None
 
@@ -203,9 +218,13 @@ def get_config(server):
 
     return connector_infos, tags, scripts
 
-def set_config(connectors, tags, scripts):
+def set_config(connectors, tags, scripts, meta: dict = None):
     """
     Сохранить конфигурацию в БД
+
+    meta (лист Meta из config.ods) пишется в таблицу state строками
+    config_version / config_hash / config_source — их отдаёт /api/state,
+    reload (set_state) эти строки не трогает.
     """
     engine = get_engine()
 
@@ -220,6 +239,38 @@ def set_config(connectors, tags, scripts):
     
     if scripts:
         set_scripts(scripts)
+
+    if meta:
+        with Session(engine) as session:
+            for state_id, desc in (
+                    ('config_version', 'registry revision loaded from config.ods'),
+                    ('config_hash', 'sha256 snapshot of the loaded config'),
+                    ('config_source', 'who published this config')):
+                key = {'config_version': 'registry_rev',
+                       'config_hash': 'config_hash',
+                       'config_source': 'source'}[state_id]
+                if meta.get(key) is None:
+                    continue
+                session.merge(State(id=state_id, value=str(meta[key]),
+                                    description=desc))
+            session.commit()
+        log.info(f"config version stored: {meta.get('registry_rev')} "
+                 f"({meta.get('source')})")
+
+
+def get_meta() -> dict:
+    """Версия загруженной конфигурации из state (для выгрузки config.ods)."""
+    engine = get_engine()
+    meta = {}
+    with Session(engine) as session:
+        rows = {s.id: s.value for s in session.scalars(select(State)).all()}
+    if rows.get('config_version') is not None:
+        meta['registry_rev'] = rows['config_version']
+    if rows.get('config_hash') is not None:
+        meta['config_hash'] = rows['config_hash']
+    if rows.get('config_source') is not None:
+        meta['source'] = rows['config_source']
+    return meta
 
 def export_config():
     """
@@ -501,6 +552,29 @@ def collect_store_metrics():
         except Exception as e:
             log.warning(f'Fail get store size {e}')
         
+def _changed(prev_value, prev_status, item):
+    # изменение качества сигнала всегда архивируем
+    if prev_status != item.status:
+        return True
+    if item.type_ == TagType.FLOAT and DEADBAND > 0:
+        try:
+            return abs(float(item.value) - float(prev_value)) > DEADBAND
+        except (TypeError, ValueError):
+            return True
+    return prev_value != item.value
+
+def _should_archive(item):
+    now = item.update_time
+    prev = _last_archived.get(item.name)
+    if prev is not None:
+        prev_value, prev_status, prev_time = prev
+        changed = _changed(prev_value, prev_status, item)
+        aged = MAX_AGE > 0 and (now - prev_time).total_seconds() >= MAX_AGE
+        if not changed and not aged:
+            return False
+    _last_archived[item.name] = (item.value, item.status, now)
+    return True
+
 def run(log_queue, store_queue, metricsq):
     global metrics_queue
 
@@ -535,7 +609,7 @@ def run(log_queue, store_queue, metricsq):
                     continue
                 
                 if isinstance(item, TagValue):
-                    if item.is_log:
+                    if item.is_log and (not ARCHIVE_FILTERING or _should_archive(item)):
                         history = History(
                             tag_id=item.name,
                             tag_time=item.update_time,

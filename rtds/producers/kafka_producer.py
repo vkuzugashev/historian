@@ -119,7 +119,10 @@ def send_history_batch(last_id: int) -> int:
             # Отправка в Kafka
             log.debug(f'Sending message: count={len(messages)}')
             producer.send(KAFKA_TOPIC, value=messages).add_callback(success_callback).add_errback(error_callback)
-            
+            # Дожидаемся фактической доставки, прежде чем продвигать last_id
+            # (иначе State обновится на недоставленные сообщения -> потеря данных при сбое брокера)
+            producer.flush(timeout=10)
+
             last_id = max_id
             log.debug(f"Sent {len(messages)} history records to Kafka. Last ID: {last_id}")
                         

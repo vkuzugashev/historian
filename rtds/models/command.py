@@ -4,6 +4,8 @@ class CommandEnum(Enum):
     STATUS=0
     RELOAD=1
     CLEAR=3
+    RESTART_CONNECTOR=4
+    WRITE=5
 
 class Command():
     command_enum:CommandEnum

@@ -1,5 +1,6 @@
 import unittest
 import sys
+import logging
 
 sys.path.extend(['.','..'])
 
@@ -8,7 +9,17 @@ from connectors.connector_modbus import ConnectorModbus;
 class ConnectorModbusMethods(unittest.TestCase):
    
     def setUp(self):
-        self.connector = ConnectorModbus('modbus', 1, 'host=0.0.0.0;port=502;unit_id=1;timeout=1;auto_open=true;auto_close=false', None, None, True, None)
+        log = logging.getLogger('test')
+        self.connector = ConnectorModbus(
+            log=log,
+            name='modbus',
+            cycle=1,
+            connection_string='host=0.0.0.0; port=502; unit_id=1; timeout=1; auto_open=true; auto_close=false',
+            tags=[],
+            read_queue=None,
+            is_read_only=True,
+            write_queue=None,
+        )
 
 #    def tearDown(self):
 #        self.connector.dispose()

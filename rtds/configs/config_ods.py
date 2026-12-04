@@ -9,10 +9,33 @@ from loggers import logger
 
 log = logger.get_logger('config')
 
+# Закладка версии конфигурации (см. tasks/tag-registry.md §6): отдельный лист
+# "Meta" с парами key/value. Загружается из файла и всегда пишется при
+# выгрузке; отсутствие листа допустимо (старые config.ods) -> meta={}.
+META_SHEET = 'Meta'
+META_COLUMNS = ['key', 'value']
+META_KEYS = ('registry_rev', 'config_hash', 'source', 'exported_at')
+
+
 def load_from_file(configFile: str):
     log.info(f'Loading config from file: {configFile}')
     data = get_data(configFile)
     return load_from_dict(data)
+
+
+def load_meta(data: dict) -> dict:
+    """Лист Meta -> dict; нет листа / пустой -> {}. Значения — строки."""
+    rows = data.get(META_SHEET)
+    if not rows or len(rows) < 2:
+        return {}
+    meta = {}
+    for row in rows[1:]:
+        item = dict(zip(rows[0], row))
+        key = str(item.get('key') or '').strip()
+        value = item.get('value')
+        if key and value not in (None, ''):
+            meta[key] = str(value).strip()
+    return meta
 
 
 def load_from_dict(data:dict):
@@ -21,6 +44,7 @@ def load_from_dict(data:dict):
     connectors = {}
     tags = {}
     scripts = {}
+    meta = load_meta(data)
    
     #load tags
     rows = data['Tags']
@@ -63,13 +87,19 @@ def load_from_dict(data:dict):
                         description=item.get('description'))
         scripts[script.name] = script
 
-    return connectors, tags, scripts
+    return connectors, tags, scripts, meta
 
 # экспорт в calc файл
-def export_to_file(connectors, tags, scripts, configFile: str):
+def export_to_file(connectors, tags, scripts, configFile: str, meta: dict = None):
     log.info(f'Export config to file: {configFile}')
 
     data = OrderedDict()
+
+    # закладка версии — всегда первой, даже если секции пустые
+    if meta:
+        data.update({META_SHEET: [META_COLUMNS] + [
+            [key, meta[key]] for key in META_KEYS if meta.get(key) is not None
+        ]})
 
     _connectors = [[
         "name", 
@@ -141,5 +171,5 @@ def export_to_file(connectors, tags, scripts, configFile: str):
 
 if __name__ == '__main__':
     configFile = os.path.join(str(Path(__name__).parent), 'config.ods')
-    connectors, tags, scripts = load_from_file(configFile=configFile)
-    print(f'Connectors: {len(connectors)}, Tags: {len(tags)}, Scripts: {len(scripts)}')
+    connectors, tags, scripts, meta = load_from_file(configFile=configFile)
+    print(f'Connectors: {len(connectors)}, Tags: {len(tags)}, Scripts: {len(scripts)}, Meta: {meta}')

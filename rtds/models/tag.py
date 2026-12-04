@@ -124,7 +124,7 @@ class Tag:
         
         # Проверим на ограничение
         if self.type_ in [TagType.INT, TagType.FLOAT]:
-            if self.min_ == self.max_:
+            if self.min_ is None or self.max_ is None or self.min_ == self.max_:
                 return
             elif self.value < self.min_:
                 self.value = self.min_
